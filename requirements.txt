@@ -1,0 +1,26 @@
+# ---------------------------------------------------------------------------
+# Core numerical / scientific
+# ---------------------------------------------------------------------------
+numpy>=1.24
+matplotlib>=3.7
+tqdm>=4.65
+
+# ---------------------------------------------------------------------------
+# RL environment + algorithms
+# ---------------------------------------------------------------------------
+gymnasium>=0.29
+
+# SBX is the preferred JAX-based PPO backend (much faster than PyTorch on CPU).
+# stable-baselines3 is kept as a PyTorch fallback (auto-detected at runtime).
+jax[cpu]>=0.4
+sbx-rl>=0.18
+stable-baselines3>=2.2
+
+# ---------------------------------------------------------------------------
+# Upstream research libraries by Jesse Cranney (ANU)
+#   - pripy                  : MHE estimator  (used via `pripy.algos.MHE`)
+#   - segment-phasing-fp-env : Gymnasium env  (used as `SegmentPhasingFP-v0`)
+# The `@autodiff` pin tracks the branch on which this project was developed.
+# ---------------------------------------------------------------------------
+git+https://github.com/jcranney/pripy.git@autodiff
+git+https://github.com/jcranney/segment-phasing-fp-env.git
