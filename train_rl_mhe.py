@@ -1,5 +1,8 @@
-import gymnasium as gym
+﻿import gymnasium as gym
 import numpy as np
+import argparse
+import json
+from dataclasses import asdict, dataclass
 from gymnasium import spaces
 try:
     from sbx import PPO               # JAX-based PPO (preferred, much faster)
@@ -18,50 +21,125 @@ from segment_phasing_fp_env import psf_autodiff as psf
 from pripy.algos import MHE
 
 
-# ===== Hyperparameters =====
+# ===== Default hyperparameters =====
 NBUFFER         = 3
 N_STACK         = 3      # PSF frames stacked in observation (addresses single-frame limitation)
 GAIN            = 0.2
 EPISODE_LEN     = 200    # steps per training episode
 ROLLOUT_LEN     = 500    # steps for evaluation rollout
-RL_MAX_ACTION   = 0.01   # RL action space directly bounded to [-0.01, 0.01]
-TRAIN_TIMESTEPS = 200_000
 
-ACTION_PENALTY_COEF = 0.05
-STREHL_DROP_PENALTY = 3.0
+DEFAULT_RESIDUAL_BOUND      = 0.01
+DEFAULT_TRAIN_TIMESTEPS     = 200_000
+DEFAULT_ACTION_PENALTY_COEF = 0.05
+DEFAULT_STREHL_DROP_PENALTY = 3.0
+DEFAULT_SIGMOID_BETA        = 8.0
+DEFAULT_SIGMOID_TAU         = 0.5
+DEFAULT_LEARNING_RATE       = 1e-4
+DEFAULT_N_STEPS             = 512
+DEFAULT_BATCH_SIZE          = 64
+DEFAULT_GAMMA               = 0.95
+DEFAULT_GAE_LAMBDA          = 0.95
+DEFAULT_CLIP_RANGE          = 0.2
+DEFAULT_ENT_COEF            = 0.01
+DEFAULT_VF_COEF             = 0.5
+DEFAULT_MAX_GRAD_NORM       = 0.5
+
+
+@dataclass(frozen=True)
+class ExperimentConfig:
+    """Configuration values that define one train/evaluate experiment."""
+
+    residual_bound: float | None = DEFAULT_RESIDUAL_BOUND
+    reward_variant: str = "sigmoid"  # "sigmoid" or "raw"
+    sigmoid_beta: float = DEFAULT_SIGMOID_BETA
+    sigmoid_tau: float = DEFAULT_SIGMOID_TAU
+    action_penalty_coef: float = DEFAULT_ACTION_PENALTY_COEF
+    strehl_drop_penalty: float = DEFAULT_STREHL_DROP_PENALTY
+    train_timesteps: int = DEFAULT_TRAIN_TIMESTEPS
+    seed: int = 0
+    learning_rate: float = DEFAULT_LEARNING_RATE
+    n_steps: int = DEFAULT_N_STEPS
+    batch_size: int = DEFAULT_BATCH_SIZE
+    gamma: float = DEFAULT_GAMMA
+    gae_lambda: float = DEFAULT_GAE_LAMBDA
+    clip_range: float = DEFAULT_CLIP_RANGE
+    ent_coef: float = DEFAULT_ENT_COEF
+    vf_coef: float = DEFAULT_VF_COEF
+    max_grad_norm: float = DEFAULT_MAX_GRAD_NORM
+
+    @property
+    def uses_sigmoid_reward(self) -> bool:
+        return self.reward_variant == "sigmoid"
+
+    @property
+    def bound_tag(self) -> str:
+        if self.residual_bound is None:
+            return "unbounded"
+        return _tag_float(self.residual_bound)
+
+    @property
+    def run_tag(self) -> str:
+        parts = [self.reward_variant, f"bound{self.bound_tag}"]
+        if self.uses_sigmoid_reward:
+            parts.extend([
+                f"beta{_tag_float(self.sigmoid_beta)}",
+                f"tau{_tag_float(self.sigmoid_tau)}",
+            ])
+        parts.extend([
+            f"drop{_tag_float(self.strehl_drop_penalty)}",
+            f"act{_tag_float(self.action_penalty_coef)}",
+            f"lr{_tag_float(self.learning_rate)}",
+            f"n{self.n_steps}",
+            f"bs{self.batch_size}",
+            f"g{_tag_float(self.gamma)}",
+            f"ent{_tag_float(self.ent_coef)}",
+            f"seed{self.seed}",
+        ])
+        return "_".join(parts)
+
+    @property
+    def bound_label(self) -> str:
+        if self.residual_bound is None:
+            return "residual limiter disabled"
+        return f"residual <= +/-{self.residual_bound:g}"
+
+
+def _tag_float(value: float) -> str:
+    return f"{value:g}".replace(".", "p").replace("-", "m")
 
 # ----- Primary Strehl-term shaping -----------------------------------------
 # Primary reward signal is a sigmoid-mapped short-exposure Strehl ratio:
 #     sigma(beta * (strehl - tau))
-# which concentrates the learning gradient in the collapse-regime Strehl
-# range [0.3, 0.7] and saturates near 1 above tau, preventing marginal
-# steady-state gains from dominating the optimisation. Setting
-# USE_SIGMOID_REWARD = False falls back to the raw-Strehl primary signal
-# used as the ablation variant in the reward-shaping study.
-USE_SIGMOID_REWARD = True
-SIGMOID_BETA       = 8.0
-SIGMOID_TAU        = 0.5
-
-
-def _map_strehl(strehl: float) -> float:
+# Its local slope is beta * sigma(x) * (1 - sigma(x)), so beta and tau
+# explicitly control where the learning signal is amplified. Set
+# --reward-variant raw to run the raw-Strehl ablation; set
+# --strehl-drop-penalty 0 to isolate the primary Strehl term.
+def _map_strehl(strehl: float, config: ExperimentConfig) -> float:
     """Apply the primary-signal mapping to an instantaneous Strehl value."""
-    if USE_SIGMOID_REWARD:
-        return float(1.0 / (1.0 + np.exp(-SIGMOID_BETA * (strehl - SIGMOID_TAU))))
+    if config.uses_sigmoid_reward:
+        return float(
+            1.0 / (1.0 + np.exp(-config.sigmoid_beta * (strehl - config.sigmoid_tau)))
+        )
     return float(strehl)
 
 
-def _strehl_reward(strehl: float, prev_strehl: float, action_norm: float) -> float:
+def _strehl_reward(
+    strehl: float,
+    prev_strehl: float,
+    action_norm: float,
+    config: ExperimentConfig,
+) -> float:
     """
     Reward = primary signal                        (sigmoid-mapped by default)
            - large penalty when Strehl drops       (promotes stability)
            - small penalty for large RL actions    (suppresses jitter)
     The drop penalty is defined on the raw Strehl difference, independent of
     the primary-signal mapping, so the penalty scale is invariant to the
-    choice of USE_SIGMOID_REWARD.
+    choice of reward_variant.
     """
-    primary        = _map_strehl(strehl)
-    drop_penalty   = STREHL_DROP_PENALTY * max(0.0, prev_strehl - strehl)
-    action_penalty = ACTION_PENALTY_COEF * action_norm
+    primary        = _map_strehl(strehl, config)
+    drop_penalty   = config.strehl_drop_penalty * max(0.0, prev_strehl - strehl)
+    action_penalty = config.action_penalty_coef * action_norm
     return float(primary - drop_penalty - action_penalty)
 
 
@@ -70,19 +148,25 @@ class RLMHEEnv(gym.Env):
     RL environment wrapping MHE control.
 
     Observation (1218-dim):
-        - N_STACK=3 consecutive normalised PSF frames  (3 × 400 = 1200 dims)
-        - N_STACK=3 corresponding MHE commands         (3 × 6   = 18 dims)
+        - N_STACK=3 consecutive normalised PSF frames  (3 x 400 = 1200 dims)
+        - N_STACK=3 corresponding MHE commands         (3 x 6   = 18 dims)
       The RL agent receives both temporal context (stacked frames) and the
       full history of MHE control signals associated with those frames.
 
-    Action (6-dim, bounded [-0.01, 0.01]):
+    Action (6-dim):
         Residual correction added on top of the MHE increment.
-        Action space is directly at the target scale (no external ε factor).
+        If residual_bound is None, the residual limiter is disabled and only the
+        base environment's physical action clipping remains.
     """
     metadata = {"render_modes": []}
 
-    def __init__(self, max_steps: int = EPISODE_LEN):
+    def __init__(
+        self,
+        max_steps: int = EPISODE_LEN,
+        config: ExperimentConfig | None = None,
+    ):
         super().__init__()
+        self.config = config or ExperimentConfig()
         self.env = gym.make("SegmentPhasingFP-v0")
         self.env.unwrapped.max_steps = max_steps
 
@@ -105,10 +189,17 @@ class RLMHEEnv(gym.Env):
             dtype=np.float32,
         )
 
-        self.action_space = spaces.Box(
-            low=-RL_MAX_ACTION, high=RL_MAX_ACTION,
-            shape=(self.nmodes,), dtype=np.float32,
-        )
+        if self.config.residual_bound is None:
+            self.action_space = spaces.Box(
+                low=self.env.action_space.low.astype(np.float32),
+                high=self.env.action_space.high.astype(np.float32),
+                dtype=np.float32,
+            )
+        else:
+            self.action_space = spaces.Box(
+                low=-self.config.residual_bound, high=self.config.residual_bound,
+                shape=(self.nmodes,), dtype=np.float32,
+            )
 
         self.current_step = 0
         self.frame_buffer = None   # (N_STACK * nmeas,)
@@ -171,7 +262,14 @@ class RLMHEEnv(gym.Env):
             self.x0[-self.nmodes:] = x_hat
 
         mhe_increment = self.com - self.old_com
-        rl_delta      = np.clip(action, -RL_MAX_ACTION, RL_MAX_ACTION)
+        if self.config.residual_bound is None:
+            rl_delta = np.asarray(action, dtype=np.float32)
+        else:
+            rl_delta = np.clip(
+                action,
+                -self.config.residual_bound,
+                self.config.residual_bound,
+            )
 
         final_action = np.clip(
             mhe_increment + rl_delta,
@@ -185,7 +283,8 @@ class RLMHEEnv(gym.Env):
         raw_strehl     = float(info.get("se_strehl", 0.0))
         current_strehl = float(np.clip(raw_strehl, 0.0, 1.0))
         reward         = _strehl_reward(current_strehl, self.prev_strehl,
-                                        float(np.linalg.norm(rl_delta)))
+                                        float(np.linalg.norm(rl_delta)),
+                                        self.config)
         self.prev_strehl = current_strehl
 
         terminated = False
@@ -200,7 +299,7 @@ class RLMHEEnv(gym.Env):
 
 # ---------------------------------------------------------------------------
 # Run pure MHE (no RL) for comparison
-# Buffer handling mirrors RLMHEEnv.step exactly so that eps=0 and MHE-only
+# Buffer handling mirrors RLMHEEnv.step exactly so that zero-residual and MHE-only
 # produce identical results with the same seed.
 # ---------------------------------------------------------------------------
 def run_mhe_only(seed: int = 0) -> tuple[list, list, list]:
@@ -246,7 +345,12 @@ def run_mhe_only(seed: int = 0) -> tuple[list, list, list]:
 
         mhe_increment = com - old_com
 
-        obs, _, _, truncated, info = base_env.step(mhe_increment)
+        final_action = np.clip(
+            mhe_increment,
+            base_env.action_space.low,
+            base_env.action_space.high,
+        )
+        obs, _, _, truncated, info = base_env.step(final_action)
         last_raw_obs = obs
 
         se_strehl = float(np.clip(info.get("se_strehl", 0.0), 0.0, 1.0))
@@ -262,20 +366,23 @@ def run_mhe_only(seed: int = 0) -> tuple[list, list, list]:
 
 
 # ---------------------------------------------------------------------------
-# Run RL+MHE with zero RL actions (epsilon = 0 baseline)
+# Run RL+MHE with the residual action forced to zero.
 # ---------------------------------------------------------------------------
-def run_eps0(seed: int = 0) -> tuple[list, list, list]:
-    """Run RLMHEEnv with zero RL actions — MHE-only through the same wrapper.
+def run_zero_residual(
+    seed: int = 0,
+    config: ExperimentConfig | None = None,
+) -> tuple[list, list, list]:
+    """Run RLMHEEnv with zero residual actions - MHE through the same wrapper.
     Returns (frames, se_strehls, le_strehls).
     """
-    env = RLMHEEnv(max_steps=ROLLOUT_LEN)
+    env = RLMHEEnv(max_steps=ROLLOUT_LEN, config=config)
     obs, _ = env.reset(seed=seed)
 
     frames     = []
     se_strehls = []
     le_strehls = []
 
-    for _ in tqdm(range(ROLLOUT_LEN), desc="eps=0 rollout"):
+    for _ in tqdm(range(ROLLOUT_LEN), desc="zero-residual rollout"):
         zero_action = np.zeros(env.nmodes, dtype=np.float32)
         obs, _, terminated, truncated, info = env.step(zero_action)
         # Latest frame = last 400 of the frame section (before com_buffer)
@@ -299,7 +406,7 @@ def save_gif(
     out: str = "simul.gif",
 ) -> None:
     n = len(frames)
-    print(f"Building GIF ({n} frames @ {fps} fps) …")
+    print(f"Building GIF ({n} frames @ {fps} fps) ...")
 
     fig, (ax_psf, ax_sr) = plt.subplots(1, 2, figsize=(10, 4), facecolor="white")
 
@@ -336,20 +443,21 @@ def save_gif(
 
 
 # ---------------------------------------------------------------------------
-# Save comparison plot: MHE-only vs eps=0 vs RL+MHE
+# Save comparison plot: MHE-only vs zero-residual wrapper vs RL+MHE
 # ---------------------------------------------------------------------------
 def save_comparison(
     se_mhe:  list, le_mhe:  list,
-    se_eps0: list, le_eps0: list,
+    se_zero: list, le_zero: list,
     se_rl:   list, le_rl:   list,
+    config: ExperimentConfig,
     out: str = "comparison.png",
 ) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(14, 5), facecolor="white")
 
     datasets = [
         (se_mhe,  le_mhe,  "#888888", "MHE only",                          "--", 2.5),
-        (se_eps0, le_eps0, "#e08800", "RL+MHE  (ε=0)",                     "-",  1.5),
-        (se_rl,   le_rl,   "#2244cc", f"RL+MHE  (action∈[±{RL_MAX_ACTION}])", "-", 1.5),
+        (se_zero, le_zero, "#e08800", "RL+MHE  (zero residual)",            "-",  1.5),
+        (se_rl,   le_rl,   "#2244cc", f"RL+MHE  ({config.bound_label})", "-", 1.5),
     ]
 
     titles = ["Short-Exposure (instantaneous) Strehl", "Long-Exposure Strehl"]
@@ -369,8 +477,8 @@ def save_comparison(
         ax.grid(True, color="#e0e0e0")
         ax.set_facecolor("#eef0f8")
 
-    plt.suptitle(f"MHE only  vs  RL+MHE (ε=0)  vs  RL+MHE  "
-                 f"[N_STACK={N_STACK}, action∈[±{RL_MAX_ACTION}]]", fontsize=12)
+    plt.suptitle(f"MHE only  vs  RL+MHE (zero residual)  vs  RL+MHE  "
+                 f"[N_STACK={N_STACK}, {config.bound_label}]", fontsize=12)
     plt.tight_layout()
     plt.savefig(out, dpi=200)
     plt.close(fig)
@@ -382,8 +490,9 @@ def save_comparison(
 # ---------------------------------------------------------------------------
 def print_summary(
     se_mhe:  list, le_mhe:  list,
-    se_eps0: list, le_eps0: list,
+    se_zero: list, le_zero: list,
     se_rl:   list, le_rl:   list,
+    config: ExperimentConfig,
 ) -> None:
     def mean_last(data, n=100):
         return float(np.mean(data[-n:])) if len(data) >= n else float(np.mean(data))
@@ -396,17 +505,185 @@ def print_summary(
 
     rows = [
         ("MHE only",                   se_mhe,  le_mhe),
-        ("RL+MHE  ε=0",                se_eps0, le_eps0),
-        (f"RL+MHE  ε=[±{RL_MAX_ACTION}]", se_rl, le_rl),
+        ("RL+MHE  zero residual",      se_zero, le_zero),
+        (f"RL+MHE  {config.bound_label}", se_rl, le_rl),
     ]
 
     print("\n" + "="*72)
-    print(f"{'Metric':<26} {'SE mean(last100)':<18} {'LE mean(last100)':<18} {'Steps→SE>0.9'}")
+    print(f"{'Metric':<26} {'SE mean(last100)':<18} {'LE mean(last100)':<18} {'Steps to SE>0.9'}")
     print("-"*72)
     for label, se, le in rows:
         s2t = steps_to_threshold(se, 0.9)
         print(f"{label:<26} {mean_last(se):<18.4f} {mean_last(le):<18.4f} {str(s2t)}")
     print("="*72 + "\n")
+
+
+def _mean_last(data: list, n: int = 100) -> float:
+    return float(np.mean(data[-n:])) if len(data) >= n else float(np.mean(data))
+
+
+def _steps_to_threshold(data: list, thresh: float = 0.9) -> int | None:
+    for i, value in enumerate(data):
+        if value >= thresh:
+            return i + 1
+    return None
+
+
+def make_metrics(
+    se_mhe: list,
+    le_mhe: list,
+    se_zero: list,
+    le_zero: list,
+    se_rl: list,
+    le_rl: list,
+) -> dict:
+    metrics = {
+        "mhe": {
+            "se_mean_last100": _mean_last(se_mhe),
+            "le_mean_last100": _mean_last(le_mhe),
+            "se_min": float(np.min(se_mhe)),
+            "le_min": float(np.min(le_mhe)),
+            "steps_to_se_0p9": _steps_to_threshold(se_mhe),
+        },
+        "zero_residual": {
+            "se_mean_last100": _mean_last(se_zero),
+            "le_mean_last100": _mean_last(le_zero),
+            "se_min": float(np.min(se_zero)),
+            "le_min": float(np.min(le_zero)),
+            "steps_to_se_0p9": _steps_to_threshold(se_zero),
+        },
+        "rl_mhe": {
+            "se_mean_last100": _mean_last(se_rl),
+            "le_mean_last100": _mean_last(le_rl),
+            "se_min": float(np.min(se_rl)),
+            "le_min": float(np.min(le_rl)),
+            "steps_to_se_0p9": _steps_to_threshold(se_rl),
+        },
+    }
+    metrics["improvement_vs_mhe"] = {
+        "le_mean_last100_abs": (
+            metrics["rl_mhe"]["le_mean_last100"]
+            - metrics["mhe"]["le_mean_last100"]
+        ),
+        "se_mean_last100_abs": (
+            metrics["rl_mhe"]["se_mean_last100"]
+            - metrics["mhe"]["se_mean_last100"]
+        ),
+        "se_min_abs": metrics["rl_mhe"]["se_min"] - metrics["mhe"]["se_min"],
+    }
+    return metrics
+
+
+def _parse_residual_bound(value: str) -> float | None:
+    if value.lower() in {"none", "unbounded", "off"}:
+        return None
+    parsed = float(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("residual bound must be positive, or use 'none'")
+    return parsed
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Train and evaluate residual RL+MHE controllers.",
+    )
+    parser.add_argument(
+        "--residual-bound",
+        type=_parse_residual_bound,
+        default=DEFAULT_RESIDUAL_BOUND,
+        help="Residual limiter. Use 'none' to disable the residual limiter.",
+    )
+    parser.add_argument("--reward-variant", choices=("sigmoid", "raw"), default="sigmoid")
+    parser.add_argument("--sigmoid-beta", type=float, default=DEFAULT_SIGMOID_BETA)
+    parser.add_argument("--sigmoid-tau", type=float, default=DEFAULT_SIGMOID_TAU)
+    parser.add_argument("--strehl-drop-penalty", type=float, default=DEFAULT_STREHL_DROP_PENALTY)
+    parser.add_argument("--action-penalty-coef", type=float, default=DEFAULT_ACTION_PENALTY_COEF)
+    parser.add_argument("--train-timesteps", type=int, default=DEFAULT_TRAIN_TIMESTEPS)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--learning-rate", type=float, default=DEFAULT_LEARNING_RATE)
+    parser.add_argument("--n-steps", type=int, default=DEFAULT_N_STEPS)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    parser.add_argument("--gamma", type=float, default=DEFAULT_GAMMA)
+    parser.add_argument("--gae-lambda", type=float, default=DEFAULT_GAE_LAMBDA)
+    parser.add_argument("--clip-range", type=float, default=DEFAULT_CLIP_RANGE)
+    parser.add_argument("--ent-coef", type=float, default=DEFAULT_ENT_COEF)
+    parser.add_argument("--vf-coef", type=float, default=DEFAULT_VF_COEF)
+    parser.add_argument("--max-grad-norm", type=float, default=DEFAULT_MAX_GRAD_NORM)
+    parser.add_argument("--output-prefix", default="rl_mhe")
+    parser.add_argument("--save-gif", action="store_true")
+    parser.add_argument("--force-train", action="store_true")
+    return parser.parse_args()
+
+
+def make_config(args: argparse.Namespace) -> ExperimentConfig:
+    return ExperimentConfig(
+        residual_bound=args.residual_bound,
+        reward_variant=args.reward_variant,
+        sigmoid_beta=args.sigmoid_beta,
+        sigmoid_tau=args.sigmoid_tau,
+        action_penalty_coef=args.action_penalty_coef,
+        strehl_drop_penalty=args.strehl_drop_penalty,
+        train_timesteps=args.train_timesteps,
+        seed=args.seed,
+        learning_rate=args.learning_rate,
+        n_steps=args.n_steps,
+        batch_size=args.batch_size,
+        gamma=args.gamma,
+        gae_lambda=args.gae_lambda,
+        clip_range=args.clip_range,
+        ent_coef=args.ent_coef,
+        vf_coef=args.vf_coef,
+        max_grad_norm=args.max_grad_norm,
+    )
+
+
+def checkpoint_name(config: ExperimentConfig) -> str:
+    backend = "sbx" if _USING_JAX_PPO else "sb3"
+    return f"ppo_rl_mhe_{backend}_{config.run_tag}"
+
+
+def save_rollout_data(
+    out: str,
+    config: ExperimentConfig,
+    rl_frames: list,
+    se_mhe: list,
+    le_mhe: list,
+    se_zero: list,
+    le_zero: list,
+    se_rl: list,
+    le_rl: list,
+) -> None:
+    np.savez_compressed(
+        out,
+        config_json=np.array(json.dumps(asdict(config), sort_keys=True)),
+        rl_frames=np.asarray(rl_frames, dtype=np.float32),
+        se_mhe=np.asarray(se_mhe, dtype=np.float32),
+        le_mhe=np.asarray(le_mhe, dtype=np.float32),
+        se_zero=np.asarray(se_zero, dtype=np.float32),
+        le_zero=np.asarray(le_zero, dtype=np.float32),
+        se_rl=np.asarray(se_rl, dtype=np.float32),
+        le_rl=np.asarray(le_rl, dtype=np.float32),
+    )
+    print(f"Saved: {out}")
+
+
+def save_metrics_json(
+    out: str,
+    config: ExperimentConfig,
+    se_mhe: list,
+    le_mhe: list,
+    se_zero: list,
+    le_zero: list,
+    se_rl: list,
+    le_rl: list,
+) -> None:
+    payload = {
+        "config": asdict(config),
+        "metrics": make_metrics(se_mhe, le_mhe, se_zero, le_zero, se_rl, le_rl),
+    }
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, sort_keys=True)
+    print(f"Saved: {out}")
 
 
 # ---------------------------------------------------------------------------
@@ -415,42 +692,49 @@ def print_summary(
 if __name__ == "__main__":
     import os
 
-    # ── 1. Train (skipped if ppo_rl_mhe.zip already exists) ───────────────
-    print(f"PPO backend: {'SBX (JAX)' if _USING_JAX_PPO else 'stable-baselines3 (PyTorch)'}")
+    args = parse_args()
+    config = make_config(args)
 
-    if os.path.exists("ppo_rl_mhe.zip"):
-        print("Found existing ppo_rl_mhe.zip — skipping training, loading model …")
-        model = PPO.load("ppo_rl_mhe")
+    # 1. Train (skipped if the backend-specific checkpoint already exists)
+    print(f"PPO backend: {'SBX (JAX)' if _USING_JAX_PPO else 'stable-baselines3 (PyTorch)'}")
+    print(f"Experiment config: {json.dumps(asdict(config), sort_keys=True)}")
+
+    model_name = checkpoint_name(config)
+    if os.path.exists(f"{model_name}.zip") and not args.force_train:
+        print(f"Found existing {model_name}.zip - skipping training, loading model ...")
+        model = PPO.load(model_name)
     else:
-        train_env = RLMHEEnv()
+        train_env = RLMHEEnv(config=config)
 
         ppo_kwargs = dict(
             policy="MlpPolicy",
             env=train_env,
             verbose=1,
-            learning_rate=1e-4,
-            n_steps=512,
-            batch_size=64,
-            gamma=0.95,
-            gae_lambda=0.95,
-            clip_range=0.2,
-            ent_coef=0.01,
-            vf_coef=0.5,
-            max_grad_norm=0.5,
+            learning_rate=config.learning_rate,
+            n_steps=config.n_steps,
+            batch_size=config.batch_size,
+            gamma=config.gamma,
+            gae_lambda=config.gae_lambda,
+            clip_range=config.clip_range,
+            ent_coef=config.ent_coef,
+            vf_coef=config.vf_coef,
+            max_grad_norm=config.max_grad_norm,
         )
         if not _USING_JAX_PPO:
             ppo_kwargs["device"] = "cpu"
 
         model = PPO(**ppo_kwargs)
-        print(f"Training PPO for {TRAIN_TIMESTEPS:,} timesteps …")
-        model.learn(total_timesteps=TRAIN_TIMESTEPS)
-        model.save("ppo_rl_mhe")
-        print("Model saved → ppo_rl_mhe.zip\n")
+        print(f"Training PPO for {config.train_timesteps:,} timesteps ...")
+        model.learn(total_timesteps=config.train_timesteps)
+        model.save(model_name)
+        with open(f"{model_name}_config.json", "w", encoding="utf-8") as f:
+            json.dump(asdict(config), f, indent=2, sort_keys=True)
+        print(f"Model saved -> {model_name}.zip\n")
 
-    # ── 2. RL+MHE rollout ─────────────────────────────────────────────────
-    print("Rolling out RL+MHE episode …")
-    rl_env = RLMHEEnv(max_steps=ROLLOUT_LEN)
-    obs, _ = rl_env.reset(seed=0)
+    # 2. RL+MHE rollout
+    print("Rolling out RL+MHE episode ...")
+    rl_env = RLMHEEnv(max_steps=ROLLOUT_LEN, config=config)
+    obs, _ = rl_env.reset(seed=config.seed)
     rl_frames, rl_se, rl_le = [], [], []
     for _ in tqdm(range(ROLLOUT_LEN), desc="RL+MHE rollout"):
         action, _ = model.predict(obs, deterministic=True)
@@ -462,29 +746,58 @@ if __name__ == "__main__":
         if terminated or truncated:
             break
 
-    # ── 3. eps=0 rollout ──────────────────────────────────────────────────
-    print("\nRolling out eps=0 episode …")
-    _, eps0_se, eps0_le = run_eps0(seed=0)
+    # 3. Zero-residual wrapper rollout
+    print("\nRolling out zero-residual episode ...")
+    _, zero_se, zero_le = run_zero_residual(seed=config.seed, config=config)
 
-    # ── 4. MHE-only rollout ───────────────────────────────────────────────
-    print("\nRolling out MHE-only episode …")
-    mhe_frames, mhe_se, mhe_le = run_mhe_only(seed=0)
+    # 4. MHE-only rollout
+    print("\nRolling out MHE-only episode ...")
+    mhe_frames, mhe_se, mhe_le = run_mhe_only(seed=config.seed)
 
-    # ── 5. Summary table ──────────────────────────────────────────────────
-    print_summary(mhe_se, mhe_le, eps0_se, eps0_le, rl_se, rl_le)
+    # 5. Summary table
+    print_summary(mhe_se, mhe_le, zero_se, zero_le, rl_se, rl_le, config)
 
-    # ── 6. Save GIF ───────────────────────────────────────────────────────
     print()
-    save_gif(rl_frames, rl_se, fps=20, out="simul.gif")
+    data_out = f"{args.output_prefix}_{config.run_tag}_rollout.npz"
+    metrics_out = f"{args.output_prefix}_{config.run_tag}_metrics.json"
+    comparison_out = f"{args.output_prefix}_{config.run_tag}_comparison.png"
+    save_rollout_data(
+        data_out,
+        config,
+        rl_frames,
+        mhe_se,
+        mhe_le,
+        zero_se,
+        zero_le,
+        rl_se,
+        rl_le,
+    )
+    save_metrics_json(
+        metrics_out,
+        config,
+        mhe_se,
+        mhe_le,
+        zero_se,
+        zero_le,
+        rl_se,
+        rl_le,
+    )
 
-    # ── 7. Save comparison plot ───────────────────────────────────────────
+    if args.save_gif:
+        gif_out = f"{args.output_prefix}_{config.run_tag}_simul.gif"
+        save_gif(rl_frames, rl_se, fps=20, out=gif_out)
+
     save_comparison(
         mhe_se,  mhe_le,
-        eps0_se, eps0_le,
+        zero_se, zero_le,
         rl_se,   rl_le,
-        out="comparison.png",
+        config,
+        out=comparison_out,
     )
 
     print("\nDone! Generated files:")
-    print("  simul.gif      ← animated PSF + SE Strehl (RL+MHE)")
-    print("  comparison.png ← SE & LE Strehl: MHE only | eps=0 | RL+MHE")
+    print(f"  {data_out} <- rollout arrays for plots or artefact visualisations")
+    print(f"  {metrics_out} <- summary metrics and experiment config")
+    if args.save_gif:
+        print(f"  {gif_out} <- optional animated PSF + SE Strehl (RL+MHE)")
+    print(f"  {comparison_out} <- SE & LE Strehl: MHE only | zero residual | RL+MHE")
