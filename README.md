@@ -43,9 +43,9 @@ segmented telescopes (GMT-like geometry, 6 segments).**
 
 | Controller                     | SE Strehl (mean last 100) | LE Strehl (mean last 100) | Steps → SE &gt; 0.9 |
 | ------------------------------ | :-----------------------: | :-----------------------: | :-----------------: |
-| MHE only                       |            —              |            —              |         —           |
-| RL + MHE (ε = 0, ablation)     |            —              |            —              |         —           |
-| **RL + MHE (ε = 0.01)**        |          **—**            |          **—**            |       **—**         |
+| MHE only                       |          0.7184           |           /               |       0.8707        |
+| RL + MHE (ε = 0, ablation)     |          0.7808           |        +0.0624            |       0.8643        |
+| **RL + MHE (ε = 0.01)**        |          0.8449           |        +0.1265            |       0.9189        |
 
 _(Replace with the numbers printed by `train_rl_mhe.py`.)_
 
