@@ -47,7 +47,6 @@ segmented telescopes (GMT-like geometry, 6 segments).**
 | RL + MHE (ε = 0, ablation)     |          0.7808           |        +0.0624            |       0.8643        |
 | **RL + MHE (ε = 0.01)**        |          0.8449           |        +0.1265            |       0.9189        |
 
-_(Replace with the numbers printed by `train_rl_mhe.py`.)_
 
 An additional reward-shaping ablation (raw Strehl vs. sigmoid Strehl) is
 included as `assets/comparison_ppo_rl_mhe_sigmoid.png` and
